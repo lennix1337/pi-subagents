@@ -69,6 +69,17 @@ describe("steering lifecycle ledger", () => {
 		assert.equal(status.delivered, 1);
 	});
 
+	it("releases the scheduled count when a scheduled target settles", () => {
+		for (const outcome of ["delivered", "failed", "recovered"] as const) {
+			const status = createSteeringStatus();
+			recordSteeringRequest(status, { id: "later", requestedAt: 1, message: "guidance", targets: [{ index: 0, state: "scheduled" }] });
+			assert.equal(status.scheduled, 1);
+			updateSteeringTarget(status, "later", 0, outcome, 2);
+			assert.equal(status.scheduled, 0, outcome);
+			assert.equal(status[outcome], 1, outcome);
+		}
+	});
+
 	it("classifies mixed target outcomes as partial", () => {
 		const status = createSteeringStatus();
 		recordSteeringRequest(status, {
