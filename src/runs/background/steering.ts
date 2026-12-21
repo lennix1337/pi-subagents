@@ -112,6 +112,7 @@ export function updateSteeringTarget(
 	const wasPending = target.state === "routed" || target.state === "queued";
 	const nowPending = state === "routed" || state === "queued";
 	if (wasPending && !nowPending) status.pending = Math.max(0, status.pending - 1);
+	if (target.state === "scheduled") status.scheduled = Math.max(0, status.scheduled - 1);
 	target.state = state;
 	if (state === "routed") target.routedAt = now;
 	if (state === "delivered") {
