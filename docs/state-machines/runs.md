@@ -25,7 +25,7 @@ Fix status: **fixed** (code + regression test that fails without it) or **catalo
 | F9 | P3 | M1 run status | `readStatus` (outside this slice, `src/shared/utils.ts`) casts `state` without checking it is a known value | catalogued |
 | F10 | P3 | M10 job tracker | any exception in `refreshJob` sets the job `failed`; the next good refresh flips it back (flap) | catalogued |
 | F11 | P3 | M14/M15 child session drain | the 11-flag drain machine exists twice (foreground and background) | catalogued |
-| F12 | P3 | M3 runner disposition | `interrupted/stopped/timedOut/usageBudgetExceeded` + `statusPayload.state` encode one disposition | catalogued |
+| F12 | P2 | M3 runner disposition | an interrupt after stop or timeout writes a contradictory pause status and emits a pause event | **fixed** |
 | F13 | P3 | M4 step status | two spellings for one state (`complete`/`completed`) | catalogued |
 | F14 | P3 | M12 wait subscriptions | record is removed before the wake message is sent; a send failure loses the wake | catalogued |
 | F15 | P3 | M20 placed run owner | `markConnectionUnknown` can overwrite `closed` | catalogued |
@@ -34,7 +34,7 @@ Fix status: **fixed** (code + regression test that fails without it) or **catalo
 | F18 | P3 | M11 completion notifier | batcher has no closed state of its own; only the notifier's `disposed` flag protects it | catalogued |
 | F19 | P3 | M10 job tracker | `handleComplete` (event) and `refreshJob` (file) both write `job.status`; a refresh that reads a not-yet-final `status.json` regresses `complete` to `running` until the next refresh | catalogued |
 
-Why F6, F11, F12 are not changed: they sit in the runner lifecycle (`subagent-runner.ts`, `execution.ts`,
+Why F6 and F11 are not changed: they sit in the runner lifecycle (`subagent-runner.ts`, `execution.ts`,
 `run-child-session.ts`), which `VISION.md` puts behind owner approval ("Broad changes need approval before they
 expand across ... runner lifecycle code"). Each is described below with the table a change would adopt.
 
@@ -104,17 +104,23 @@ expand across ... runner lifecycle code"). Each is described below with the tabl
 
 ## M3. Runner disposition (interrupt / stop / timeout / usage budget)
 
-- Where: `subagent-runner.ts:1916-1923` (`interrupted`, `timedOut`, `stopped`, `usageBudgetExceeded`),
-  `interruptRunner` 3400, `stopRunner` 3425, `timeoutRunner` 3461, end-of-run derivation 4912.
-- States (implicit): running, paused (interrupted), stopping/stopped, timed out, usage-budget failed, finished.
-- Guards: `interruptRunner` needs `state === "running"` and not already interrupted; `stopRunner` needs not
-  stopped/timed out and `state` running or paused; `timeoutRunner` needs none of stopped/interrupted/timed out.
-  They are mutually consistent: stop beats timeout and vice versa by whichever comes first; a paused run ignores
-  its deadline until resumed or stopped.
-- Finding **F12** (P3): four booleans plus `statusPayload.state` encode one disposition; the same precedence is
-  restated per step (3016, 4519) and per run (4912). No inconsistency found today; the replacement would be a
-  single `disposition` union with one `requestDisposition(next)` that rejects illegal moves (paused to timed out,
-  stopped to anything). Catalogued: runner lifecycle, owner approval needed.
+- The runner owns one `RunnerDisposition`. `transitionDisposition` accepts these transitions before
+  the corresponding handler writes status, records an event, or signals children:
+
+  | from | event | to |
+  |------|-------|----|
+  | running | interrupt | paused |
+  | running / paused | whole-run stop | stopped |
+  | running | deadline or run timeout proven by a child result | timed-out |
+  | any | process-tree proof fails during teardown | probe-failed |
+
+- Control requests also require an active status projection; terminal status can already be published
+  by an early failure path. Timeout inferred from results must work even after such a publication.
+- Usage-budget exhaustion is separate: it prevents admission and can occur while already admitted
+  children continue to drain. Its failure outcome does not supersede a whole-run stop or timeout.
+- **F12**: stop and timeout leave the status projection running while children drain. The old interrupt
+  guard only checked that projection, so it could report a pause after either control had won.
+  `test/unit/runner-disposition.test.ts` reproduces both races in one inbox scan.
 
 ## M4. Step status inside `status.json`
 
@@ -390,4 +396,4 @@ expand across ... runner lifecycle code"). Each is described below with the tabl
 | M26 wake sleep | 2 | one-shot flag | unchanged | none |
 | M27 index markers | 2 | derived | unchanged | none |
 
-Totals: 27 machines catalogued; 5 findings fixed (F1 P2, F2 P2, F3 P2, F4 P3, F5 P3); 14 catalogued only.
+Totals: 27 machines catalogued; 6 findings fixed (F1 P2, F2 P2, F3 P2, F4 P3, F5 P3, F12 P2); 13 catalogued only.
