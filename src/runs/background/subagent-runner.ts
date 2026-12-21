@@ -1854,6 +1854,8 @@ async function runSingleStepWithTimeout(
 	}
 }
 
+type RunnerDisposition = "running" | "paused" | "stopped" | "timed-out" | "probe-failed";
+
 export async function runSubagent(
 	config: SubagentRunConfig,
 	childSessions: ChildSessionFactory,
@@ -1880,13 +1882,13 @@ export async function runSubagent(
 	const queuedStepSteers = new Map<number, SteerRequest[]>();
 	const childStopRequests = new Map<number, { childId: string; requestedAt: number }>();
 	const pendingStepSteers: SteerRequest[] = [];
-	let interrupted = false;
+	let disposition: RunnerDisposition = "running";
+	const runDisposition = (): RunnerDisposition => disposition;
+	const runEnding = () => disposition === "stopped" || disposition === "timed-out";
 	let currentActivityState: ActivityState | undefined;
 	let activityTimer: NodeJS.Timeout | undefined;
 	let timeoutTimer: NodeJS.Timeout | undefined;
 	let checkpointTimer: NodeJS.Timeout | undefined;
-	let timedOut = false;
-	let stopped = false;
 	let usageBudgetExceeded = false;
 	const timeoutMessage = config.timeoutMs !== undefined ? `Subagent timed out after ${config.timeoutMs}ms.` : undefined;
 	const stopMessage = SUBAGENT_STOPPED_MESSAGE;
@@ -2342,7 +2344,7 @@ export async function runSubagent(
 			return;
 		}
 		activeChildInterrupts.set(flatIndex, interrupt);
-		if (interrupted) interrupt();
+		if (runDisposition() === "paused") interrupt();
 	};
 	const registerStepTimeout = (flatIndex: number, interrupt: (() => void) | undefined): void => {
 		if (!interrupt) {
@@ -2350,7 +2352,7 @@ export async function runSubagent(
 			return;
 		}
 		activeChildTimeouts.set(flatIndex, interrupt);
-		if (timedOut) interrupt();
+		if (runDisposition() === "timed-out") interrupt();
 	};
 	const registerStepStop = (flatIndex: number, stop: (() => void) | undefined): void => {
 		if (!stop) {
@@ -2358,7 +2360,7 @@ export async function runSubagent(
 			return;
 		}
 		activeChildStops.set(flatIndex, stop);
-		if (stopped || childStopRequests.has(flatIndex)) stop();
+		if (runDisposition() === "stopped" || childStopRequests.has(flatIndex)) stop();
 	};
 	const registerStepSteer = (flatIndex: number, steer: StepSteerHandler | undefined): void => {
 		if (!steer) {
@@ -2972,12 +2974,12 @@ export async function runSubagent(
 		const step = requiredStatusStep(statusPayload, fi);
 		const childStopped = singleResult.stopped === true;
 		const childInterrupted = singleResult.interrupted === true;
-		step.status = stopped || childStopped ? "stopped" : timedOut ? "failed" : childInterrupted ? "paused" : singleResult.execution?.status === "partial" ? "partial" : singleResult.exitCode === 0 ? "complete" : "failed";
+		step.status = runDisposition() === "stopped" || childStopped ? "stopped" : runDisposition() === "timed-out" ? "failed" : childInterrupted ? "paused" : singleResult.execution?.status === "partial" ? "partial" : singleResult.exitCode === 0 ? "complete" : "failed";
 		step.endedAt = endedAt;
 		step.durationMs = endedAt - startedAt;
-		step.exitCode = stopped || childStopped ? 1 : timedOut ? 1 : childInterrupted ? 0 : singleResult.exitCode;
-		setOptionalProperty(step, "timedOut", timedOut || singleResult.timedOut ? true : undefined);
-		setOptionalProperty(step, "stopped", stopped || childStopped ? true : undefined);
+		step.exitCode = runEnding() || childStopped ? 1 : childInterrupted ? 0 : singleResult.exitCode;
+		setOptionalProperty(step, "timedOut", runDisposition() === "timed-out" || singleResult.timedOut ? true : undefined);
+		setOptionalProperty(step, "stopped", runDisposition() === "stopped" || childStopped ? true : undefined);
 		setOptionalProperty(step, "toolBudget", singleResult.toolBudget);
 		setOptionalProperty(step, "toolBudgetBlocked", singleResult.toolBudgetBlocked);
 		if (singleResult.toolBudget) statusPayload.toolBudget = singleResult.toolBudget;
@@ -2988,7 +2990,7 @@ export async function runSubagent(
 		setOptionalProperty(step, "requestedModel", singleResult.requestedModel);
 		setOptionalProperty(step, "contextOverflow", singleResult.contextOverflow);
 		setOptionalProperty(step, "totalCost", singleResult.totalCost);
-		setOptionalProperty(step, "error", stopped || childStopped ? stopMessage : timedOut ? (timeoutMessage ?? SUBAGENT_TIMED_OUT_MESSAGE) : singleResult.error);
+		setOptionalProperty(step, "error", runDisposition() === "stopped" || childStopped ? stopMessage : runDisposition() === "timed-out" ? (timeoutMessage ?? SUBAGENT_TIMED_OUT_MESSAGE) : singleResult.error);
 		setOptionalProperty(step, "transcriptPath", singleResult.transcriptPath ?? step.transcriptPath);
 		setOptionalProperty(step, "transcriptError", singleResult.transcriptError);
 		setOptionalProperty(step, "agentContract", singleResult.agentContract);
@@ -3346,10 +3348,17 @@ export async function runSubagent(
 		});
 		writeStatusPayload();
 	}, config.deadlineAt);
+	const transitionDisposition = (next: Exclude<RunnerDisposition, "running">, source: "control" | "result" = "control"): boolean => {
+		if (next !== "probe-failed") {
+			if (source === "control" && statusPayload.state !== disposition) return false;
+			if (disposition !== "running" && !(disposition === "paused" && next === "stopped")) return false;
+		}
+		disposition = next;
+		return true;
+	};
 	const interruptRunner = () => {
 		consumeInterruptRequest(asyncDir);
-		if (interrupted || statusPayload.state !== "running") return;
-		interrupted = true;
+		if (!transitionDisposition("paused")) return;
 		setupInterruptController.abort();
 		const now = Date.now();
 		statusPayload.state = "paused";
@@ -3375,9 +3384,7 @@ export async function runSubagent(
 		interruptActiveChildren();
 	};
 	const stopRunner = () => {
-		if (stopped || timedOut || (statusPayload.state !== "running" && statusPayload.state !== "paused")) return;
-		stopped = true;
-		interrupted = false;
+		if (!transitionDisposition("stopped")) return;
 		const now = Date.now();
 		statusPayload.stopped = true;
 		statusPayload.error = stopMessage;
@@ -3409,8 +3416,7 @@ export async function runSubagent(
 		stopActiveChildren();
 	};
 	const timeoutRunner = () => {
-		if (timedOut || stopped || interrupted || statusPayload.state !== "running") return;
-		timedOut = true;
+		if (!transitionDisposition("timed-out")) return;
 		const now = Date.now();
 		const message = timeoutMessage ?? SUBAGENT_TIMED_OUT_MESSAGE;
 		statusPayload.timedOut = true;
@@ -3472,7 +3478,7 @@ export async function runSubagent(
 			const deadlineAt = config.deadlineAt;
 			checkpointTimer = setTimeout(() => {
 				checkpointTimer = undefined;
-				if (timedOut || stopped || interrupted) return;
+				if (runDisposition() !== "running") return;
 				if (!statusPayload.steps.some((step) => step.status === "running")) return;
 				const now = Date.now();
 				const seconds = Math.round(Math.max(0, deadlineAt - now) / 1000);
@@ -3504,7 +3510,7 @@ export async function runSubagent(
 	let flatIndex = 0;
 	let stepCursor = 0;
 	while (true) {
-		if (interrupted || timedOut || stopped) break;
+		if (runDisposition() !== "running") break;
 		consumePendingAppendRequests();
 		if (stepCursor >= steps.length) break;
 		refreshUsageBudget();
@@ -3589,7 +3595,7 @@ export async function runSubagent(
 					placeholder.durationMs = 0;
 				}
 				previousOutput = "Dynamic fanout produced 0 results.";
-				const groupAcceptance = effectiveDynamicGroupAcceptance.explicit && !timedOut && !stopped
+				const groupAcceptance = effectiveDynamicGroupAcceptance.explicit && !runEnding()
 					? await evaluateAcceptance(omitUndefinedProperties({
 						acceptance: effectiveDynamicGroupAcceptance,
 						output: "",
@@ -3603,8 +3609,8 @@ export async function runSubagent(
 						reportOptional: isAgentContract(step.agentContract),
 					}))
 					: undefined;
-				const groupStopped = stopped || stopAbortController.signal.aborted;
-				const groupTimedOut = !groupStopped && (timedOut || timeoutAbortController.signal.aborted);
+				const groupStopped = runDisposition() === "stopped" || stopAbortController.signal.aborted;
+				const groupTimedOut = !groupStopped && (runDisposition() === "timed-out" || timeoutAbortController.signal.aborted);
 				const effectiveGroupAcceptance = groupTimedOut || groupStopped ? undefined : groupAcceptance;
 				if (placeholder && effectiveGroupAcceptance) placeholder.acceptance = effectiveGroupAcceptance;
 				const groupAcceptanceFailure = effectiveGroupAcceptance && (!isAgentContract(step.agentContract) || step.gateOn === "acceptance") ? acceptanceFailureMessage(effectiveGroupAcceptance) : undefined;
@@ -3761,10 +3767,10 @@ export async function runSubagent(
 					appendJsonl(eventsPath, JSON.stringify({ type: "subagent.step.failed", ts: skippedAt, runId: id, stepIndex: fi, agent: task.agent, exitCode: 1, durationMs: 0 }));
 					return omitUndefinedProperties({ agent: task.agent, ...(task.sessionName ? { sessionName: task.sessionName } : {}), context: task.context, output: message, error: message, exitCode: 1 as number | null, skipped: true });
 				}
-				if (timedOut) return timedOutStepResult(task.agent, task.context, task.sessionName);
-				if (stopped) return stoppedStepResult(task.agent, task.context, task.sessionName);
+				if (runDisposition() === "timed-out") return timedOutStepResult(task.agent, task.context, task.sessionName);
+				if (runDisposition() === "stopped") return stoppedStepResult(task.agent, task.context, task.sessionName);
 				if (childStopRequests.has(fi)) return childStopResult(fi, task.agent, task.context);
-				if (interrupted) return pausedStepResult(task.agent, task.context, task.sessionName);
+				if (runDisposition() === "paused") return pausedStepResult(task.agent, task.context, task.sessionName);
 				if (aborted && failFast) {
 					const skippedAt = Date.now();
 					requiredStatusStep(statusPayload, fi).status = "failed";
@@ -3823,7 +3829,7 @@ export async function runSubagent(
 					prepareExternalActivity: (externalCwd, signal) => prepareExternalActivity(fi, externalCwd, signal),
 					onExternalStreamActivity: () => recordExternalStreamActivity(fi),
 					onExternalJob: (externalJob) => updateExternalJob(fi, externalJob),
-					skipAcceptance: () => timedOut || stopped || childStopRequests.has(fi),
+					skipAcceptance: () => runEnding() || childStopRequests.has(fi),
 					usageBudgetExhausted: continuationUsageBudgetExhausted,
 					usageBudget: config.usageBudget,
 					orcaProgressTab,
@@ -3837,13 +3843,13 @@ export async function runSubagent(
 				writeStatusPayload();
 				appendCapabilityCeilingAppliedEvent(eventsPath, id, fi, task.agent, singleResult);
 		appendJsonl(eventsPath, JSON.stringify({
-			type: stopped || childStopped ? "subagent.step.stopped" : timedOut ? "subagent.step.failed" : childInterrupted ? "subagent.step.paused" : singleResult.exitCode === 0 ? "subagent.step.completed" : "subagent.step.failed",
+			type: runDisposition() === "stopped" || childStopped ? "subagent.step.stopped" : runDisposition() === "timed-out" ? "subagent.step.failed" : childInterrupted ? "subagent.step.paused" : singleResult.exitCode === 0 ? "subagent.step.completed" : "subagent.step.failed",
 			ts: taskEndTime, runId: id, stepIndex: fi, agent: task.agent,
-			exitCode: stopped || childStopped ? 1 : timedOut ? 1 : childInterrupted ? 0 : singleResult.exitCode, durationMs: taskEndTime - taskStartTime,
+			exitCode: runEnding() || childStopped ? 1 : childInterrupted ? 0 : singleResult.exitCode, durationMs: taskEndTime - taskStartTime,
 		}));
-		if (stopped || childStopped) appendTerminalChildStatusEvent(fi, taskEndTime);
+		if (runDisposition() === "stopped" || childStopped) appendTerminalChildStatusEvent(fi, taskEndTime);
 		if (singleResult.exitCode !== 0 && failFast && !childStopped) aborted = true;
-				return stopped || childStopped ? { ...singleResult, output: stopMessage, error: stopMessage, exitCode: 1, interrupted: false, timedOut: false, stopped: true, skipped: false } : timedOut ? { ...singleResult, output: singleResult.output || (timeoutMessage ?? SUBAGENT_TIMED_OUT_MESSAGE), error: singleResult.error ?? timeoutMessage ?? SUBAGENT_TIMED_OUT_MESSAGE, exitCode: 1, interrupted: false, timedOut: true, skipped: false } : { ...singleResult, skipped: false };
+				return runDisposition() === "stopped" || childStopped ? { ...singleResult, output: stopMessage, error: stopMessage, exitCode: 1, interrupted: false, timedOut: false, stopped: true, skipped: false } : runDisposition() === "timed-out" ? { ...singleResult, output: singleResult.output || (timeoutMessage ?? SUBAGENT_TIMED_OUT_MESSAGE), error: singleResult.error ?? timeoutMessage ?? SUBAGENT_TIMED_OUT_MESSAGE, exitCode: 1, interrupted: false, timedOut: true, skipped: false } : { ...singleResult, skipped: false };
 			}, globalSemaphore);
 
 			flatIndex += dynamicSteps.length;
@@ -3921,7 +3927,7 @@ export async function runSubagent(
 						stepIndex,
 					};
 					statusPayload.outputs = outputs;
-					const groupAcceptance = !timedOut && !stopped
+					const groupAcceptance = !runEnding()
 						? await evaluateAcceptance(omitUndefinedProperties({
 							acceptance: effectiveDynamicGroupAcceptance,
 							output: "",
@@ -3935,8 +3941,8 @@ export async function runSubagent(
 							reportOptional: isAgentContract(step.agentContract),
 						}))
 						: undefined;
-					const groupStopped = stopped || stopAbortController.signal.aborted;
-					const groupTimedOut = !groupStopped && (timedOut || timeoutAbortController.signal.aborted);
+					const groupStopped = runDisposition() === "stopped" || stopAbortController.signal.aborted;
+					const groupTimedOut = !groupStopped && (runDisposition() === "timed-out" || timeoutAbortController.signal.aborted);
 					const effectiveGroupAcceptance = groupTimedOut || groupStopped ? undefined : groupAcceptance;
 					const groupAcceptanceFailure = effectiveDynamicGroupAcceptance.explicit && effectiveGroupAcceptance && (!isAgentContract(step.agentContract) || step.gateOn === "acceptance") ? acceptanceFailureMessage(effectiveGroupAcceptance) : undefined;
 					const groupError = groupStopped ? stopMessage : groupTimedOut ? timeoutMessage ?? SUBAGENT_TIMED_OUT_MESSAGE : groupAcceptanceFailure;
@@ -4051,7 +4057,7 @@ export async function runSubagent(
 						},
 					}));
 					if (config.deadlineAt !== undefined && Date.now() >= config.deadlineAt) timeoutRunner();
-					if (setupSignal.aborted) throw new Error(stopped ? stopMessage : timedOut ? timeoutMessage ?? SUBAGENT_TIMED_OUT_MESSAGE : "Subagent paused during worktree setup.");
+					if (setupSignal.aborted) throw new Error(runDisposition() === "stopped" ? stopMessage : runDisposition() === "timed-out" ? timeoutMessage ?? SUBAGENT_TIMED_OUT_MESSAGE : "Subagent paused during worktree setup.");
 				} catch (error) {
 					if (worktreeSetup) await cleanupRemainingWorktree(worktreeSetup, stepIndex, groupStartFlatIndex);
 					if (config.deadlineAt !== undefined && Date.now() >= config.deadlineAt) timeoutRunner();
@@ -4119,10 +4125,10 @@ export async function runSubagent(
 							}));
 							return omitUndefinedProperties({ agent: task.agent, ...(task.sessionName ? { sessionName: task.sessionName } : {}), context: task.context, output: message, error: message, exitCode: 1 as number | null, skipped: true });
 						}
-						if (timedOut) return timedOutStepResult(task.agent, task.context, task.sessionName);
-						if (stopped) return stoppedStepResult(task.agent, task.context, task.sessionName);
+						if (runDisposition() === "timed-out") return timedOutStepResult(task.agent, task.context, task.sessionName);
+						if (runDisposition() === "stopped") return stoppedStepResult(task.agent, task.context, task.sessionName);
 						if (childStopRequests.has(fi)) return childStopResult(fi, task.agent, task.context);
-						if (interrupted) return pausedStepResult(task.agent, task.context, task.sessionName);
+						if (runDisposition() === "paused") return pausedStepResult(task.agent, task.context, task.sessionName);
 						if (aborted && failFast) {
 							const skippedAt = Date.now();
 							requiredStatusStep(statusPayload, fi).status = "failed";
@@ -4197,7 +4203,7 @@ export async function runSubagent(
 							prepareExternalActivity: (externalCwd, signal) => prepareExternalActivity(fi, externalCwd, signal),
 							onExternalStreamActivity: () => recordExternalStreamActivity(fi),
 							onExternalJob: (externalJob) => updateExternalJob(fi, externalJob),
-							skipAcceptance: () => timedOut || stopped || childStopRequests.has(fi),
+							skipAcceptance: () => runEnding() || childStopRequests.has(fi),
 							usageBudgetExhausted: continuationUsageBudgetExhausted,
 							usageBudget: config.usageBudget,
 							orcaProgressTab,
@@ -4218,13 +4224,13 @@ export async function runSubagent(
 						appendCapabilityCeilingAppliedEvent(eventsPath, id, fi, task.agent, singleResult);
 
 						appendJsonl(eventsPath, JSON.stringify({
-							type: stopped || childStopped ? "subagent.step.stopped" : timedOut ? "subagent.step.failed" : childInterrupted ? "subagent.step.paused" : singleResult.exitCode === 0 ? "subagent.step.completed" : "subagent.step.failed",
+							type: runDisposition() === "stopped" || childStopped ? "subagent.step.stopped" : runDisposition() === "timed-out" ? "subagent.step.failed" : childInterrupted ? "subagent.step.paused" : singleResult.exitCode === 0 ? "subagent.step.completed" : "subagent.step.failed",
 							ts: taskEndTime, runId: id, stepIndex: fi, agent: task.agent,
-							exitCode: stopped || childStopped ? 1 : timedOut ? 1 : childInterrupted ? 0 : singleResult.exitCode, durationMs: taskDuration,
+							exitCode: runEnding() || childStopped ? 1 : childInterrupted ? 0 : singleResult.exitCode, durationMs: taskDuration,
 						}));
-						if (stopped || childStopped) appendTerminalChildStatusEvent(fi, taskEndTime);
+						if (runDisposition() === "stopped" || childStopped) appendTerminalChildStatusEvent(fi, taskEndTime);
 						if (singleResult.exitCode !== 0 && failFast && !childStopped) aborted = true;
-						return stopped || childStopped ? { ...singleResult, output: stopMessage, error: stopMessage, exitCode: 1, interrupted: false, timedOut: false, stopped: true, skipped: false } : timedOut ? { ...singleResult, output: singleResult.output || (timeoutMessage ?? SUBAGENT_TIMED_OUT_MESSAGE), error: singleResult.error ?? timeoutMessage ?? SUBAGENT_TIMED_OUT_MESSAGE, exitCode: 1, interrupted: false, timedOut: true, skipped: false } : { ...singleResult, skipped: false };
+						return runDisposition() === "stopped" || childStopped ? { ...singleResult, output: stopMessage, error: stopMessage, exitCode: 1, interrupted: false, timedOut: false, stopped: true, skipped: false } : runDisposition() === "timed-out" ? { ...singleResult, output: singleResult.output || (timeoutMessage ?? SUBAGENT_TIMED_OUT_MESSAGE), error: singleResult.error ?? timeoutMessage ?? SUBAGENT_TIMED_OUT_MESSAGE, exitCode: 1, interrupted: false, timedOut: true, skipped: false } : { ...singleResult, skipped: false };
 					},
 					globalSemaphore,
 				);
@@ -4396,12 +4402,12 @@ export async function runSubagent(
 			}
 		} else {
 			const seqStep = step as SubagentStep;
-			if (timedOut) {
+			if (runDisposition() === "timed-out") {
 				results.push(timedOutStepResult(seqStep.agent, seqStep.context, seqStep.sessionName));
 				flatIndex++;
 				continue;
 			}
-			if (stopped) {
+			if (runDisposition() === "stopped") {
 				results.push(stoppedStepResult(seqStep.agent, seqStep.context, seqStep.sessionName));
 				flatIndex++;
 				continue;
@@ -4411,7 +4417,7 @@ export async function runSubagent(
 				flatIndex++;
 				continue;
 			}
-			if (interrupted) {
+			if (runDisposition() === "paused") {
 				results.push(pausedStepResult(seqStep.agent, seqStep.context, seqStep.sessionName));
 				flatIndex++;
 				continue;
@@ -4461,14 +4467,14 @@ export async function runSubagent(
 					const message = error instanceof Error ? error.message : String(error);
 					if (childStopRequests.has(flatIndex)) markChildStopped(flatIndex);
 					const statusStep = requiredStatusStep(statusPayload, flatIndex);
-					statusStep.status = stopped || childStopRequests.has(flatIndex) ? "stopped" : interrupted ? "paused" : "failed";
+					statusStep.status = runDisposition() === "stopped" || childStopRequests.has(flatIndex) ? "stopped" : runDisposition() === "paused" ? "paused" : "failed";
 					statusStep.error ??= message;
-					statusStep.exitCode = interrupted ? 0 : 1;
+					statusStep.exitCode = runDisposition() === "paused" ? 0 : 1;
 					statusStep.endedAt = Date.now();
-					results.push(stopped ? stoppedStepResult(seqStep.agent, seqStep.context, seqStep.sessionName)
+					results.push(runDisposition() === "stopped" ? stoppedStepResult(seqStep.agent, seqStep.context, seqStep.sessionName)
 						: childStopRequests.has(flatIndex) ? childStopResult(flatIndex, seqStep.agent, seqStep.context)
-						: timedOut ? timedOutStepResult(seqStep.agent, seqStep.context, seqStep.sessionName)
-						: interrupted ? pausedStepResult(seqStep.agent, seqStep.context, seqStep.sessionName)
+						: runDisposition() === "timed-out" ? timedOutStepResult(seqStep.agent, seqStep.context, seqStep.sessionName)
+						: runDisposition() === "paused" ? pausedStepResult(seqStep.agent, seqStep.context, seqStep.sessionName)
 						: { agent: seqStep.agent, output: message, error: message, exitCode: 1, success: false });
 					statusPayload.error ??= message;
 					writeStatusPayload();
@@ -4477,13 +4483,13 @@ export async function runSubagent(
 				}
 			}
 			if (singleWorktreeSetup && config.deadlineAt !== undefined && Date.now() >= config.deadlineAt) timeoutRunner();
-			if (singleWorktreeSetup && (timedOut || stopped || interrupted || childStopRequests.has(flatIndex))) {
+			if (singleWorktreeSetup && (runDisposition() !== "running" || childStopRequests.has(flatIndex))) {
 				await cleanupRemainingWorktree(singleWorktreeSetup, stepIndex, flatIndex);
-				results.push(stopped ? stoppedStepResult(seqStep.agent, seqStep.context, seqStep.sessionName)
+				results.push(runDisposition() === "stopped" ? stoppedStepResult(seqStep.agent, seqStep.context, seqStep.sessionName)
 					: childStopRequests.has(flatIndex) ? childStopResult(flatIndex, seqStep.agent, seqStep.context)
-					: timedOut ? timedOutStepResult(seqStep.agent, seqStep.context, seqStep.sessionName)
+					: runDisposition() === "timed-out" ? timedOutStepResult(seqStep.agent, seqStep.context, seqStep.sessionName)
 					: pausedStepResult(seqStep.agent, seqStep.context, seqStep.sessionName));
-				if (interrupted) requiredStatusStep(statusPayload, flatIndex).status = "paused";
+				if (runDisposition() === "paused") requiredStatusStep(statusPayload, flatIndex).status = "paused";
 				flatIndex++;
 				continue;
 			}
@@ -4548,7 +4554,7 @@ export async function runSubagent(
 				prepareExternalActivity: (externalCwd, signal) => prepareExternalActivity(flatIndex, externalCwd, signal),
 				onExternalStreamActivity: () => recordExternalStreamActivity(flatIndex),
 				onExternalJob: (externalJob) => updateExternalJob(flatIndex, externalJob),
-				skipAcceptance: () => timedOut || stopped || childStopRequests.has(flatIndex),
+				skipAcceptance: () => runEnding() || childStopRequests.has(flatIndex),
 				usageBudgetExhausted: continuationUsageBudgetExhausted,
 				usageBudget: config.usageBudget,
 				orcaProgressTab,
@@ -4571,12 +4577,12 @@ export async function runSubagent(
 				launchContractDigest: singleResult.launchContractDigest,
 				launchResolvedExtensions: singleResult.launchResolvedExtensions,
 				runtimeAcknowledgedExtensions: singleResult.runtimeAcknowledgedExtensions,
-				output: stopped || childStopped ? stopMessage : timedOut ? singleResult.output || (timeoutMessage ?? SUBAGENT_TIMED_OUT_MESSAGE) : singleResult.output,
+				output: runDisposition() === "stopped" || childStopped ? stopMessage : runDisposition() === "timed-out" ? singleResult.output || (timeoutMessage ?? SUBAGENT_TIMED_OUT_MESSAGE) : singleResult.output,
 				outputState: singleResult.outputState,
 				outputPartial: singleResult.outputPartial,
-				error: stopped || childStopped ? stopMessage : timedOut ? (timeoutMessage ?? SUBAGENT_TIMED_OUT_MESSAGE) : singleResult.error,
-				success: !stopped && !childStopped && !timedOut && singleResult.interrupted !== true && singleResult.exitCode === 0 && singleResult.execution?.status !== "partial",
-				exitCode: stopped || childStopped ? 1 : timedOut ? 1 : singleResult.interrupted === true ? 0 : singleResult.exitCode,
+				error: runDisposition() === "stopped" || childStopped ? stopMessage : runDisposition() === "timed-out" ? (timeoutMessage ?? SUBAGENT_TIMED_OUT_MESSAGE) : singleResult.error,
+				success: !runEnding() && !childStopped && singleResult.interrupted !== true && singleResult.exitCode === 0 && singleResult.execution?.status !== "partial",
+				exitCode: runEnding() || childStopped ? 1 : singleResult.interrupted === true ? 0 : singleResult.exitCode,
 				sessionFile: singleResult.sessionFile,
 				intercomTarget: singleResult.intercomTarget,
 				model: singleResult.model,
@@ -4604,8 +4610,8 @@ export async function runSubagent(
 				capabilityCeiling: singleResult.capabilityCeiling,
 				capabilityAudit: singleResult.capabilityAudit,
 				interrupted: singleResult.interrupted,
-				timedOut: timedOut || singleResult.timedOut ? true : undefined,
-				stopped: stopped || childStopped ? true : undefined,
+				timedOut: runDisposition() === "timed-out" || singleResult.timedOut ? true : undefined,
+				stopped: runDisposition() === "stopped" || childStopped ? true : undefined,
 				toolBudget: singleResult.toolBudget,
 				toolBudgetBlocked: singleResult.toolBudgetBlocked,
 				runner: singleResult.runner,
@@ -4664,16 +4670,16 @@ export async function runSubagent(
 			appendCapabilityCeilingAppliedEvent(eventsPath, id, flatIndex, seqStep.agent, singleResult);
 
 			appendJsonl(eventsPath, JSON.stringify({
-				type: stopped || childStopped ? "subagent.step.stopped" : timedOut ? "subagent.step.failed" : childInterrupted ? "subagent.step.paused" : singleResult.exitCode === 0 ? "subagent.step.completed" : "subagent.step.failed",
+				type: runDisposition() === "stopped" || childStopped ? "subagent.step.stopped" : runDisposition() === "timed-out" ? "subagent.step.failed" : childInterrupted ? "subagent.step.paused" : singleResult.exitCode === 0 ? "subagent.step.completed" : "subagent.step.failed",
 				ts: stepEndTime,
 				runId: id,
 				stepIndex: flatIndex,
 				agent: seqStep.agent,
-				exitCode: stopped || childStopped ? 1 : timedOut ? 1 : childInterrupted ? 0 : singleResult.exitCode,
+				exitCode: runEnding() || childStopped ? 1 : childInterrupted ? 0 : singleResult.exitCode,
 				durationMs: stepEndTime - stepStartTime,
 				tokens: stepTokens,
 			}));
-			if (stopped || childStopped) appendTerminalChildStatusEvent(flatIndex, stepEndTime);
+			if (runDisposition() === "stopped" || childStopped) appendTerminalChildStatusEvent(flatIndex, stepEndTime);
 			if (singleWorktreeSetup && !singleResult.detached) {
 				const setup = singleWorktreeSetup;
 				await finalizeWorktree(setup, stepIndex, flatIndex, () => {
@@ -4736,9 +4742,7 @@ export async function runSubagent(
 
 	await Promise.all([...externalActivityEvidence.values()].map((evidence) => evidence.probeInFlight).filter((probe): probe is Promise<void> => probe !== undefined));
 	if (periodicGitProbeFailure) {
-		stopped = false;
-		timedOut = false;
-		interrupted = false;
+		transitionDisposition("probe-failed");
 		delete statusPayload.stopped;
 		delete statusPayload.timedOut;
 		statusPayload.error = periodicGitProbeFailure.message;
@@ -4831,8 +4835,8 @@ export async function runSubagent(
 		clearTimeout(checkpointTimer);
 		checkpointTimer = undefined;
 	}
-	if (!timedOut && !stopped && !interrupted && config.timeoutMs !== undefined && timeoutMessage !== undefined && results.some((result) => result.timedOut === true && result.error?.startsWith(timeoutMessage))) {
-		timedOut = true;
+	if (config.timeoutMs !== undefined && timeoutMessage !== undefined && results.some((result) => result.timedOut === true && result.error?.startsWith(timeoutMessage))) {
+		transitionDisposition("timed-out", "result");
 	}
 	disposeControlInbox();
 	try {
@@ -4841,18 +4845,19 @@ export async function runSubagent(
 		appendJsonl(eventsPath, JSON.stringify({ type: "subagent.run.stop_inbox_close_failed", ts: Date.now(), runId: id, message: error instanceof Error ? error.message : String(error) }));
 	}
 	for (const request of consumeStopRequestPayloads(asyncDir)) stopChildStep(request);
-	const signalTerminated = !stopped && !timedOut && !interrupted && results.some((result) => result.exitCode !== 0 && isUnexplainedProcessSignal(omitUndefinedProperties({
+	const finalDisposition = runDisposition();
+	const signalTerminated = finalDisposition === "running" && results.some((result) => result.exitCode !== 0 && isUnexplainedProcessSignal(omitUndefinedProperties({
 		processSignal: result.processSignal,
 		interrupted: result.interrupted,
 		timedOut: result.timedOut,
 		stopped: result.stopped,
 	})));
-	const partialWithEvidence = !stopped && !signalTerminated && !timedOut && !usageBudgetExceeded && !interrupted && results.some(partialEvidenceResult) && !results.some(concreteFailureResult);
+	const partialWithEvidence = finalDisposition === "running" && !signalTerminated && !usageBudgetExceeded && results.some(partialEvidenceResult) && !results.some(concreteFailureResult);
 	statusWriteCoalescer.flush(statusPath);
 	const publication = new Promise<void>((resolve, reject) => {
 		finalResultPublication = { resolve, reject };
 	});
-	statusPayload.state = stopped || signalTerminated ? "stopped" : timedOut || usageBudgetExceeded ? "failed" : interrupted ? "paused" : results.every((r) => r.success) ? "complete" : partialWithEvidence ? "partial" : "failed";
+	statusPayload.state = finalDisposition === "stopped" || signalTerminated ? "stopped" : finalDisposition === "timed-out" || finalDisposition === "probe-failed" || usageBudgetExceeded ? "failed" : finalDisposition === "paused" ? "paused" : results.every((r) => r.success) ? "complete" : partialWithEvidence ? "partial" : "failed";
 	closeSteerInbox(asyncDir, statusPayload.state, (filePath, payload) => runPersistence.write(filePath, payload));
 	for (const request of consumeSteerRequests(asyncDir)) deliverSteerRequest(request);
 	const effectiveSessionFile = sessionFile ?? latestSessionFile;
@@ -4871,13 +4876,13 @@ export async function runSubagent(
 	}
 	const runEndedAt = Date.now();
 	delete statusPayload.activityState;
-	if (stopped) {
+	if (finalDisposition === "stopped") {
 		statusPayload.stopped = true;
 		statusPayload.error = stopMessage;
 	} else if (signalTerminated && !statusPayload.error) {
 		setOptionalProperty(statusPayload, "error", results.find((result) => result.processSignal)?.error);
 	}
-	if (timedOut) {
+	if (finalDisposition === "timed-out") {
 		statusPayload.timedOut = true;
 		statusPayload.error = timeoutMessage ?? SUBAGENT_TIMED_OUT_MESSAGE;
 	}
@@ -4921,13 +4926,13 @@ export async function runSubagent(
 			mode: resultMode,
 			success: statusPayload.state === "complete",
 			state: statusPayload.state,
-			summary: stopped ? stopMessage : signalTerminated ? (statusPayload.error ?? "Subagent process terminated by signal.") : timedOut ? timedOutRunSummary(timeoutMessage ?? SUBAGENT_TIMED_OUT_MESSAGE, summary, results) : usageBudgetExceeded ? (statusPayload.error ?? "Usage budget exhausted.") : interrupted ? "Paused after interrupt. Waiting for explicit next action." : statusPayload.state === "partial" ? (statusPayload.error ?? summary) : summary,
+			summary: finalDisposition === "stopped" ? stopMessage : signalTerminated ? (statusPayload.error ?? "Subagent process terminated by signal.") : finalDisposition === "timed-out" ? timedOutRunSummary(timeoutMessage ?? SUBAGENT_TIMED_OUT_MESSAGE, summary, results) : usageBudgetExceeded ? (statusPayload.error ?? "Usage budget exhausted.") : finalDisposition === "paused" ? "Paused after interrupt. Waiting for explicit next action." : statusPayload.state === "partial" ? (statusPayload.error ?? summary) : summary,
 			...(config.timeoutMs !== undefined ? { timeoutMs: config.timeoutMs } : {}),
 			...(config.deadlineAt !== undefined ? { deadlineAt: config.deadlineAt } : {}),
 			...(statusPayload.toolBudget ? { toolBudget: statusPayload.toolBudget } : {}),
 			...(statusPayload.toolBudgetBlocked ? { toolBudgetBlocked: true } : {}),
 			...(statusPayload.usageBudget ? { usageBudget: statusPayload.usageBudget } : {}),
-			...(stopped ? { stopped: true, error: stopMessage } : timedOut ? { timedOut: true, error: timeoutMessage ?? SUBAGENT_TIMED_OUT_MESSAGE } : usageBudgetExceeded ? { error: statusPayload.error ?? "Usage budget exhausted." } : {}),
+			...(finalDisposition === "stopped" ? { stopped: true, error: stopMessage } : finalDisposition === "timed-out" ? { timedOut: true, error: timeoutMessage ?? SUBAGENT_TIMED_OUT_MESSAGE } : usageBudgetExceeded ? { error: statusPayload.error ?? "Usage budget exhausted." } : {}),
 			results: results.map((r) => omitUndefinedProperties({
 				agent: r.agent,
 				...(r.sessionName ? { sessionName: r.sessionName } : {}),
